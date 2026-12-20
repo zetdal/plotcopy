@@ -240,6 +240,25 @@ try {
     Object.keys(o).forEach(function (k) { n[k] = o[k]; });
     return n;
   }
+  function remapIds(v, map) {
+    if (typeof v === "string") return map[v] || v;
+    if (Array.isArray(v)) return v.map(function (x) { return remapIds(x, map); });
+    if (v && typeof v === "object") {
+      var n = {};
+      Object.keys(v).forEach(function (k) { n[map[k] || k] = remapIds(v[k], map); });
+      return n;
+    }
+    return v;
+  }
+  function countHits(v, map) {
+    var hits = 0;
+    (function walk(x) {
+      if (typeof x === "string") { if (map[x]) hits++; return; }
+      if (Array.isArray(x)) { x.forEach(walk); return; }
+      if (x && typeof x === "object") Object.keys(x).forEach(function (k) { if (map[k]) hits++; walk(x[k]); });
+    })(v);
+    return hits;
+  }
 
   async function run(srcId, targetId) {
     if (busy) {
@@ -348,15 +367,25 @@ try {
         }
       }
 
+      var introMap = {};
+      var srcIntroIds = [];
       var intros = (D.intros || []).map(function (it) {
         var conv = it.conversation || {};
+        var newIntroId = uuid();
+        srcIntroIds.push(it.id || null);
+        if (it.id) introMap[it.id] = newIntroId;
         var msgs = (conv.messages || []).map(function (m) {
           var n = copyObj(m);
           if (n.senderId && idMap[n.senderId]) n.senderId = idMap[n.senderId];
           n.tempId = Date.now() + "-" + Math.random();
           return n;
         });
+        if (it.coverImageUrl) log("인트로 커버 이미지는 원본을 참조로 연결했어요");
         return {
+          id: newIntroId,
+          name: it.name != null ? it.name : null,
+          description: it.description != null ? it.description : null,
+          coverImageUrl: it.coverImageUrl ? bare(it.coverImageUrl) : null,
           conversation: { messages: msgs, cyoaChoices: conv.cyoaChoices || null },
           publicConversationMessageCount: it.publicConversationMessageCount,
           playerCharacterSelectionIndex: it.playerCharacterSelectionIndex,
@@ -373,6 +402,20 @@ try {
           : chars.map(function (c2) { return { characterId: c2.nid, name: c2.name, description: null }; }),
         contents: aboutSrc && aboutSrc.contents && aboutSrc.contents.length ? aboutSrc.contents : [{ type: "text", content: "" }]
       };
+
+      var baseMap = {};
+      chars.forEach(function (c4) { baseMap[c4.sid] = c4.nid; });
+      profs.forEach(function (p4) { baseMap[p4.sid] = p4.nid; });
+      var srcPlugins = D.plugins != null ? D.plugins : (src.plugins || null);
+      function buildMap(iMap) {
+        var m = copyObj(baseMap);
+        Object.keys(iMap).forEach(function (k) { m[k] = iMap[k]; });
+        return m;
+      }
+      var plugins = srcPlugins ? remapIds(srcPlugins, buildMap(introMap)) : null;
+      if (srcPlugins && srcPlugins.length) {
+        log("플러그인 " + srcPlugins.length + "개, ID " + countHits(srcPlugins, buildMap(introMap)) + "곳 새로 연결");
+      }
 
       log("비공개 설정 적용 중...");
       await api("PATCH", "/v1/plots/" + nid + "/private", { isPrivate: src.isPrivate === true });
@@ -395,7 +438,7 @@ try {
         stylePreset: D.stylePreset != null ? D.stylePreset : (src.stylePreset || null),
         infoBoxSetting: D.infoBoxSetting != null ? D.infoBoxSetting : (src.infoBoxSetting || null),
         cyoaSetting: D.cyoaSetting != null ? D.cyoaSetting : (src.cyoaSetting || null),
-        plugins: D.plugins != null ? D.plugins : (src.plugins || null),
+        plugins: plugins,
         name: name,
         longDescription: longDescription,
         narrator: narrator,
@@ -405,6 +448,32 @@ try {
         intros: intros,
         exampleConversations: D.exampleConversation || D.exampleConversations || []
       });
+
+      if (srcPlugins && srcPlugins.length) {
+        try {
+          log("플러그인 연결 확인 중...");
+          var chk = await api("GET", "/v1/plots/" + nid + "/creator");
+          var CD = chk.draft || chk;
+          var realIntros = CD.intros || [];
+          var realMap = {};
+          var changed = false;
+          srcIntroIds.forEach(function (sidI, idx) {
+            var real = realIntros[idx] && realIntros[idx].id;
+            if (!sidI || !real) return;
+            realMap[sidI] = real;
+            if (real !== introMap[sidI]) changed = true;
+          });
+          var gotPlugins = CD.plugins || [];
+          if (changed || gotPlugins.length !== srcPlugins.length) {
+            log(changed ? "서버가 인트로 ID를 바꿔서 플러그인을 다시 맞춰요" : "플러그인이 덜 저장돼서 다시 저장해요");
+            plugins = remapIds(srcPlugins, buildMap(changed ? realMap : introMap));
+            await api("PATCH", "/v1/plots/" + nid, { plugins: plugins, lorebookIds: lorebookIds });
+          }
+          log("플러그인 " + srcPlugins.length + "개 복사됨");
+        } catch (e8) {
+          log("플러그인 확인 실패: " + trunc(e8.message, 100));
+        }
+      }
 
       try {
         var cs = await api("GET", "/v1/creator/plots/" + srcId + "/comment-setting");
